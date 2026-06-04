@@ -5,8 +5,7 @@ import OSLog
 import Vision
 
 private struct MouthLandmarkResult {
-    let cropRect: CGRect
-    let previewPoints: [CGPoint]
+    let outerPoints: [CGPoint]
     let openScore: Float
     let widthScore: Float
     let confidence: Float
@@ -55,7 +54,6 @@ final class MouthROIProcessor: ObservableObject {
     static let shared = MouthROIProcessor()
     private static let logger = Logger(subsystem: "com.ijiwarunahello.VisionProTeleop", category: "MouthExpression")
 
-    @Published private(set) var previewImage: UIImage?
     @Published private(set) var roiWidth: Int = 0
     @Published private(set) var roiHeight: Int = 0
     @Published private(set) var fps: Int = 0
@@ -64,6 +62,8 @@ final class MouthROIProcessor: ObservableObject {
     @Published private(set) var widthScore: Float = 0
     @Published private(set) var confidence: Float = 0
     @Published private(set) var detectionStatus: String = "Waiting"
+    @Published private(set) var latestOuterPoints: [CGPoint] = []
+    @Published private(set) var latestImageSize: CGSize = .zero
     @Published var isEnabled: Bool = false {
         didSet {
             updateSubscription()
@@ -74,16 +74,15 @@ final class MouthROIProcessor: ObservableObject {
     private var consumerID: UUID?
     private var frameCountForFPS: Int = 0
     private var lastFPSUpdate = Date()
-    private var lastPreviewUpdate = Date.distantPast
+    private var lastDetectionUpdate = Date.distantPast
     private var lastDiagnosticLog = Date.distantPast
     private var lastLoggedDetectionStatus = "Waiting"
-    private let previewInterval: TimeInterval = 0.1
+    private let detectionInterval: TimeInterval = 0.1
     private let diagnosticLogInterval: TimeInterval = 1.0
 
     private init() {}
 
     func reset() {
-        previewImage = nil
         roiWidth = 0
         roiHeight = 0
         fps = 0
@@ -92,9 +91,11 @@ final class MouthROIProcessor: ObservableObject {
         widthScore = 0
         confidence = 0
         detectionStatus = "Waiting"
+        latestOuterPoints = []
+        latestImageSize = .zero
         frameCountForFPS = 0
         lastFPSUpdate = Date()
-        lastPreviewUpdate = .distantPast
+        lastDetectionUpdate = .distantPast
         lastDiagnosticLog = .distantPast
         lastLoggedDetectionStatus = "Waiting"
         MouthExpressionStreamStore.shared.clear()
@@ -127,8 +128,8 @@ final class MouthROIProcessor: ObservableObject {
             lastFPSUpdate = now
         }
 
-        guard now.timeIntervalSince(lastPreviewUpdate) >= previewInterval else { return }
-        lastPreviewUpdate = now
+        guard now.timeIntervalSince(lastDetectionUpdate) >= detectionInterval else { return }
+        lastDetectionUpdate = now
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -141,20 +142,16 @@ final class MouthROIProcessor: ObservableObject {
             imageHeight: height
         )
 
-        let roi = landmarkResult?.cropRect ?? fallbackROI
-        roiWidth = Int(roi.width)
-        roiHeight = Int(roi.height)
+        roiWidth = Int(fallbackROI.width)
+        roiHeight = Int(fallbackROI.height)
+        latestImageSize = CGSize(width: width, height: height)
+        latestOuterPoints = landmarkResult?.outerPoints ?? []
 
         if let landmarkResult {
             applyLandmarkFeatures(landmarkResult)
         } else {
-            updateFallbackExpressionFeatures(from: fullImage, roi: roi)
+            updateFallbackExpressionFeatures(from: fullImage, roi: fallbackROI)
         }
-
-        let ciImage = fullImage.cropped(to: roi)
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
-        let image = UIImage(cgImage: cgImage)
-        previewImage = drawLandmarkOverlay(on: image, points: landmarkResult?.previewPoints ?? [])
 
         logDiagnosticsIfNeeded(now: now)
     }
@@ -267,17 +264,9 @@ final class MouthROIProcessor: ObservableObject {
 
         let faceWidth = max(face.boundingBox.width * width, 1)
         let mouthAspect = measureBounds.height / max(measureBounds.width, 1)
-        let cropRect = expandedCropRect(around: outerBounds, imageWidth: width, imageHeight: height)
-        let previewPoints = outerPoints.map { point in
-            CGPoint(
-                x: point.x - cropRect.minX,
-                y: cropRect.height - (point.y - cropRect.minY)
-            )
-        }
 
         return MouthLandmarkResult(
-            cropRect: cropRect,
-            previewPoints: previewPoints,
+            outerPoints: outerPoints,
             openScore: Self.clamp01(Float((mouthAspect - 0.04) * 4.0)),
             widthScore: Self.clamp01(Float(outerBounds.width / faceWidth)),
             confidence: Self.clamp01(face.confidence)
@@ -307,43 +296,134 @@ final class MouthROIProcessor: ObservableObject {
         return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
-    private func expandedCropRect(around rect: CGRect, imageWidth: CGFloat, imageHeight: CGFloat) -> CGRect {
-        let targetWidth = max(rect.width * 2.4, 160)
-        let targetHeight = max(rect.height * 4.0, targetWidth * 0.6)
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let originX = min(max(center.x - targetWidth * 0.5, 0), max(imageWidth - targetWidth, 0))
-        let originY = min(max(center.y - targetHeight * 0.5, 0), max(imageHeight - targetHeight, 0))
-        return CGRect(
-            x: originX,
-            y: originY,
-            width: min(targetWidth, imageWidth),
-            height: min(targetHeight, imageHeight)
-        )
+    func renderOverlay(on image: UIImage) -> UIImage {
+        let displaySize = image.size
+        guard displaySize.width > 0, displaySize.height > 0 else { return image }
+
+        let sourceSize = latestImageSize == .zero ? displaySize : latestImageSize
+        let scaleX = displaySize.width / sourceSize.width
+        let scaleY = displaySize.height / sourceSize.height
+
+        let mappedPoints: [CGPoint] = latestOuterPoints.map { point in
+            CGPoint(
+                x: point.x * scaleX,
+                y: displaySize.height - point.y * scaleY
+            )
+        }
+
+        let renderer = UIGraphicsImageRenderer(size: displaySize)
+        return renderer.image { context in
+            image.draw(in: CGRect(origin: .zero, size: displaySize))
+
+            drawLandmarks(in: context.cgContext, points: mappedPoints, displaySize: displaySize)
+            drawStatsPanel(in: context.cgContext, displaySize: displaySize)
+        }
     }
 
-    private func drawLandmarkOverlay(on image: UIImage, points: [CGPoint]) -> UIImage {
-        guard points.count >= 2 else { return image }
+    private func drawLandmarks(in cg: CGContext, points: [CGPoint], displaySize: CGSize) {
+        guard points.count >= 2 else { return }
 
-        let renderer = UIGraphicsImageRenderer(size: image.size)
-        return renderer.image { context in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
+        let pointSize = max(6.0, displaySize.height * 0.006)
+        let lineWidth = max(2.5, displaySize.height * 0.003)
 
-            let path = UIBezierPath()
-            path.move(to: points[0])
-            for point in points.dropFirst() {
-                path.addLine(to: point)
-            }
-            path.close()
+        let path = UIBezierPath()
+        path.move(to: points[0])
+        for point in points.dropFirst() {
+            path.addLine(to: point)
+        }
+        path.close()
 
-            UIColor.white.withAlphaComponent(0.9).setStroke()
-            path.lineWidth = 3
-            path.stroke()
+        UIColor.white.withAlphaComponent(0.9).setStroke()
+        path.lineWidth = lineWidth
+        path.stroke()
 
+        UIColor.white.withAlphaComponent(0.85).setFill()
+        for point in points {
+            let marker = CGRect(
+                x: point.x - pointSize * 0.5,
+                y: point.y - pointSize * 0.5,
+                width: pointSize,
+                height: pointSize
+            )
+            cg.fillEllipse(in: marker)
+        }
+    }
+
+    private func drawStatsPanel(in cg: CGContext, displaySize: CGSize) {
+        let padding = max(16.0, displaySize.width * 0.012)
+        let fontSize = max(22.0, displaySize.height * 0.026)
+        let lineHeight = fontSize * 1.35
+        let panelWidth = max(360.0, min(displaySize.width * 0.42, displaySize.width - padding * 2))
+        let labelColumn = panelWidth * 0.22
+        let valueColumn = panelWidth * 0.18
+        let barColumn = panelWidth - labelColumn - valueColumn - padding * 2
+        let lineCount = 6
+        let panelHeight = padding * 2 + lineHeight * CGFloat(lineCount)
+        let panel = CGRect(x: padding, y: padding, width: panelWidth, height: panelHeight)
+
+        UIColor.black.withAlphaComponent(0.55).setFill()
+        UIBezierPath(roundedRect: panel, cornerRadius: padding * 0.6).fill()
+
+        let textAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .medium),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.95),
+        ]
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+            .foregroundColor: UIColor.white.withAlphaComponent(0.7),
+        ]
+
+        var y = panel.minY + padding
+        let textX = panel.minX + padding
+
+        let headerString = "Mouth ROI"
+        headerString.draw(at: CGPoint(x: textX, y: y), withAttributes: textAttrs)
+        let fpsString = "fps \(fps)"
+        let fpsSize = fpsString.size(withAttributes: labelAttrs)
+        fpsString.draw(
+            at: CGPoint(x: panel.maxX - padding - fpsSize.width, y: y),
+            withAttributes: labelAttrs
+        )
+        y += lineHeight
+
+        "status: \(detectionStatus)".draw(at: CGPoint(x: textX, y: y), withAttributes: labelAttrs)
+        y += lineHeight
+
+        "frames \(processedFrameCount)   roi \(roiWidth)x\(roiHeight)"
+            .draw(at: CGPoint(x: textX, y: y), withAttributes: labelAttrs)
+        y += lineHeight
+
+        let metrics: [(String, Float)] = [
+            ("open", openScore),
+            ("width", widthScore),
+            ("conf", confidence),
+        ]
+
+        for (label, value) in metrics {
+            label.draw(at: CGPoint(x: textX, y: y), withAttributes: labelAttrs)
+
+            let valueText = String(format: "%.2f", value)
+            valueText.draw(
+                at: CGPoint(x: textX + labelColumn, y: y),
+                withAttributes: textAttrs
+            )
+
+            let barOrigin = CGPoint(x: textX + labelColumn + valueColumn, y: y + fontSize * 0.28)
+            let barRect = CGRect(x: barOrigin.x, y: barOrigin.y, width: barColumn, height: fontSize * 0.55)
+            UIColor.white.withAlphaComponent(0.18).setFill()
+            UIBezierPath(roundedRect: barRect, cornerRadius: barRect.height * 0.3).fill()
+
+            let clamped = CGFloat(max(0, min(1, value)))
+            let fillRect = CGRect(
+                x: barRect.minX,
+                y: barRect.minY,
+                width: barRect.width * clamped,
+                height: barRect.height
+            )
             UIColor.white.withAlphaComponent(0.85).setFill()
-            for point in points {
-                let marker = CGRect(x: point.x - 3, y: point.y - 3, width: 6, height: 6)
-                context.cgContext.fillEllipse(in: marker)
-            }
+            UIBezierPath(roundedRect: fillRect, cornerRadius: fillRect.height * 0.3).fill()
+
+            y += lineHeight
         }
     }
 
