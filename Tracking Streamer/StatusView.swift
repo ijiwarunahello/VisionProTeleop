@@ -92,6 +92,7 @@ struct StatusOverlay: View {
     var mujocoManager: (any MuJoCoManager)?  // Optional MuJoCo manager for combined streaming
     @ObservedObject var dataManager = DataManager.shared
     @ObservedObject private var uvcCameraManager = UVCCameraManager.shared
+    @ObservedObject private var mouthROIProcessor = MouthROIProcessor.shared
     @ObservedObject private var recordingManager = RecordingManager.shared
     @State private var ipAddresses: [(name: String, address: String)] = []
     @State private var pythonConnected: Bool = false
@@ -278,6 +279,18 @@ struct StatusOverlay: View {
                     }
                 }
             }
+        }
+        .onAppear {
+            updateMouthROIProcessorState()
+        }
+        .onDisappear {
+            mouthROIProcessor.isEnabled = false
+        }
+        .onChange(of: dataManager.videoSource) { _, _ in
+            updateMouthROIProcessorState()
+        }
+        .onChange(of: uvcCameraManager.isCapturing) { _, _ in
+            updateMouthROIProcessorState()
         }
     }
     
@@ -1036,6 +1049,12 @@ struct StatusOverlay: View {
                         }
                         if uvcCameraManager.fps > 0 {
                             Text("\(uvcCameraManager.fps) fps")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.7))
+                                .monospacedDigit()
+                        }
+                        if uvcCameraManager.receivedFrameCount > 0 {
+                            Text("\(uvcCameraManager.receivedFrameCount) frames")
                                 .font(.caption2)
                                 .foregroundColor(.white.opacity(0.7))
                                 .monospacedDigit()
@@ -2126,9 +2145,124 @@ struct StatusOverlay: View {
                     Text("Stereo: Side-by-side left/right feed")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.4))
+
+                    mouthROIPreviewSection
                 }
             }
         }
+    }
+
+    private var mouthROIPreviewSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+                .background(Color.white.opacity(0.3))
+
+            HStack {
+                Text("Mouth ROI")
+                    .font(.caption)
+                    .fontWeight(.medium)
+                    .foregroundColor(.white.opacity(0.6))
+                Spacer()
+                if mouthROIProcessor.fps > 0 {
+                    Text("\(mouthROIProcessor.fps) fps")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.7))
+                        .monospacedDigit()
+                }
+            }
+
+            ZStack {
+                Rectangle()
+                    .fill(Color.black.opacity(0.25))
+                    .aspectRatio(1.6, contentMode: .fit)
+                    .overlay(
+                        Rectangle()
+                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                    )
+
+                if let image = mouthROIProcessor.previewImage {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    Text("Waiting for crop")
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.5))
+                }
+            }
+            .clipped()
+
+            HStack(spacing: 10) {
+                if mouthROIProcessor.roiWidth > 0 {
+                    Text("\(mouthROIProcessor.roiWidth)x\(mouthROIProcessor.roiHeight)")
+                }
+                Text("\(mouthROIProcessor.processedFrameCount) frames")
+                Text(mouthROIProcessor.detectionStatus)
+            }
+            .font(.caption2)
+            .foregroundColor(.white.opacity(0.55))
+            .monospacedDigit()
+
+            HStack(spacing: 10) {
+                Text("open \(String(format: "%.2f", mouthROIProcessor.openScore))")
+                Text("width \(String(format: "%.2f", mouthROIProcessor.widthScore))")
+                Text("conf \(String(format: "%.2f", mouthROIProcessor.confidence))")
+            }
+            .font(.caption2)
+            .foregroundColor(.white.opacity(0.55))
+            .monospacedDigit()
+
+            VStack(spacing: 6) {
+                mouthFeatureBar(
+                    label: "Open",
+                    value: mouthROIProcessor.openScore,
+                    emphasized: true
+                )
+                mouthFeatureBar(
+                    label: "Width",
+                    value: mouthROIProcessor.widthScore,
+                    emphasized: false
+                )
+                mouthFeatureBar(
+                    label: "Confidence",
+                    value: mouthROIProcessor.confidence,
+                    emphasized: false
+                )
+            }
+        }
+    }
+
+    private func mouthFeatureBar(label: String, value: Float, emphasized: Bool) -> some View {
+        let clampedValue = min(1, max(0, CGFloat(value)))
+
+        return HStack(spacing: 8) {
+            Text(label)
+                .font(.caption2)
+                .foregroundColor(.white.opacity(emphasized ? 0.75 : 0.55))
+                .frame(width: 58, alignment: .leading)
+
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+
+                    Rectangle()
+                        .fill(Color.white.opacity(emphasized ? 0.82 : 0.55))
+                        .frame(width: proxy.size.width * clampedValue)
+                }
+            }
+            .frame(height: 7)
+
+            Text(String(format: "%.2f", Double(value)))
+                .font(.caption2)
+                .foregroundColor(.white.opacity(0.55))
+                .monospacedDigit()
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+
+    private func updateMouthROIProcessorState() {
+        mouthROIProcessor.isEnabled = dataManager.videoSource == .uvcCamera && uvcCameraManager.isCapturing
     }
     
     private var viewControlsPanelContent: some View {
