@@ -26,6 +26,7 @@ class UVCCameraManager: NSObject, ObservableObject {
     @Published var frameWidth: Int = 0
     @Published var frameHeight: Int = 0
     @Published var fps: Int = 0
+    @Published var receivedFrameCount: Int = 0
     @Published var stereoEnabled: Bool = false  // Whether current camera feed should be treated as stereo
     
     // MARK: - Stereo Preference Persistence
@@ -74,6 +75,7 @@ class UVCCameraManager: NSObject, ObservableObject {
     
     // Raw pixel buffer callback for calibration and processing
     var onPixelBufferReceived: ((CVPixelBuffer) -> Void)?
+    private var pixelBufferConsumers: [UUID: (CVPixelBuffer) -> Void] = [:]
     
     // MARK: - Initialization
     
@@ -239,6 +241,7 @@ class UVCCameraManager: NSObject, ObservableObject {
                 self.frameWidth = 0
                 self.frameHeight = 0
                 self.fps = 0
+                self.receivedFrameCount = 0
             }
             
             // Return if no device selected
@@ -303,6 +306,7 @@ class UVCCameraManager: NSObject, ObservableObject {
                 Task { @MainActor in
                     self.isCapturing = true
                     self.frameCount = 0
+                    self.receivedFrameCount = 0
                     self.lastFPSUpdate = Date()
                     
                     // Automatically switch video source to UVC camera when capture starts
@@ -327,8 +331,26 @@ class UVCCameraManager: NSObject, ObservableObject {
                     self.isCapturing = false
                     self.currentFrame = nil
                     self.fps = 0
+                    self.receivedFrameCount = 0
                 }
             }
+        }
+    }
+
+    func addPixelBufferConsumer(_ consumer: @escaping (CVPixelBuffer) -> Void) -> UUID {
+        let id = UUID()
+        pixelBufferConsumers[id] = consumer
+        return id
+    }
+
+    func removePixelBufferConsumer(id: UUID) {
+        pixelBufferConsumers.removeValue(forKey: id)
+    }
+
+    private func notifyPixelBufferConsumers(_ pixelBuffer: CVPixelBuffer) {
+        onPixelBufferReceived?(pixelBuffer)
+        for consumer in pixelBufferConsumers.values {
+            consumer(pixelBuffer)
         }
     }
 }
@@ -345,7 +367,7 @@ extension UVCCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         // Notify raw pixel buffer consumers (for calibration, etc.)
         // This runs on the capture queue, not main actor
         Task { @MainActor [pixelBuffer] in
-            self.onPixelBufferReceived?(pixelBuffer)
+            self.notifyPixelBufferConsumers(pixelBuffer)
         }
         
         // Convert to UIImage
@@ -358,6 +380,7 @@ extension UVCCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             self.currentFrame = uiImage
             self.frameWidth = width
             self.frameHeight = height
+            self.receivedFrameCount += 1
             
             // Calculate FPS
             self.frameCount += 1

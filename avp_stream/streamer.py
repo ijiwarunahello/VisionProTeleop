@@ -1,5 +1,6 @@
 import grpc
 from avp_stream.grpc_msg import * 
+from avp_stream.mouth_expression import normalize_mouth_expression, parse_mouth_expression_from_matrices
 from threading import Thread, Lock, Condition
 from avp_stream.utils.grpc_utils import * 
 import time 
@@ -279,6 +280,7 @@ class TrackingData:
         "left_arm", "right_arm",
         "left_pinch_distance", "right_pinch_distance",
         "left_wrist_roll", "right_wrist_roll",
+        "mouth_expression",
     }
     
     def __init__(self, data: Optional[Dict[str, Any]] = None):
@@ -297,6 +299,7 @@ class TrackingData:
             self._head = None
             self._left = None
             self._right = None
+            self._mouth_expression = None
             return
         
         # Extract head (1, 4, 4) -> (4, 4)
@@ -320,6 +323,7 @@ class TrackingData:
             pinch_distance=data.get("right_pinch_distance", 0.0),
             wrist_roll=data.get("right_wrist_roll", 0.0),
         )
+        self._mouth_expression = data.get("mouth_expression")
     
     @classmethod
     def from_streamer(cls, streamer: "VisionProStreamer") -> "TrackingData":
@@ -345,6 +349,11 @@ class TrackingData:
     def right(self) -> Optional[HandData]:
         """Right hand tracking data as (N, 4, 4) HandData array."""
         return self._right
+
+    @property
+    def mouth_expression(self) -> Optional[Dict[str, Any]]:
+        """Mouth expression features from the UVC mouth ROI, if available."""
+        return self._mouth_expression
     
     @property
     def raw(self) -> Optional[Dict[str, Any]]:
@@ -406,7 +415,8 @@ class TrackingData:
             return "<TrackingData: no data>"
         left_joints = self._left.shape[0] if self._left is not None else 0
         right_joints = self._right.shape[0] if self._right is not None else 0
-        return f"<TrackingData: head + L({left_joints}j) + R({right_joints}j)>"
+        mouth = " + mouth" if self._mouth_expression else ""
+        return f"<TrackingData: head + L({left_joints}j) + R({right_joints}j){mouth}>"
 
 
 # =============================================================================
@@ -1076,8 +1086,9 @@ class VisionProStreamer:
                 head = inv_attach @ head
             
             # Process skeleton joints (27 joints if new app, 25 if old app)
+            right_joints = list(hand_update.right_hand.skeleton.jointMatrices)
             left_fingers_full = process_matrices(hand_update.left_hand.skeleton.jointMatrices)
-            right_fingers_full = process_matrices(hand_update.right_hand.skeleton.jointMatrices)
+            right_fingers_full = process_matrices(right_joints)
             
             # Check if we have the new 27-joint format or old 25-joint format
             # New ordering: [0-24] standard 25 joints, [25-26] forearm joints
@@ -1108,11 +1119,14 @@ class VisionProStreamer:
 
             transformations["right_wrist_roll"] = get_wrist_roll(transformations["right_wrist"])
             transformations["left_wrist_roll"] = get_wrist_roll(transformations["left_wrist"])
+
+            mouth_expression = parse_mouth_expression_from_matrices(right_joints)
+            if mouth_expression is not None:
+                transformations["mouth_expression"] = mouth_expression
             
             # Parse marker detection data from right hand skeleton
             # Format: After 27 joints, header matrix (m00=666.0, m01=count), then image pose matrices
             # Images can be ArUco markers (m30=0) or custom images (m30=1)
-            right_joints = list(hand_update.right_hand.skeleton.jointMatrices)
             if len(right_joints) > 27:
                 # Check for marker header
                 header = right_joints[27]
@@ -2207,6 +2221,13 @@ class VisionProStreamer:
         if raw_data is None:
             return None
         return TrackingData(raw_data)
+
+    def get_latest_mouth_expression(self, use_cache=False, cache_ms=10) -> Optional[Dict[str, Any]]:
+        """Return the latest mouth expression sample received from the Vision Pro app."""
+        latest = self.get_latest(use_cache=use_cache, cache_ms=cache_ms)
+        if latest is None:
+            return None
+        return normalize_mouth_expression(latest.mouth_expression)
         
     def get_recording(self): 
         """Return a copy of all recorded tracking samples (requires `record=True`).
@@ -5078,4 +5099,4 @@ if __name__ == "__main__":
     while True: 
 
         latest = streamer.get_latest()
-        print(latest) 
+        print(latest)

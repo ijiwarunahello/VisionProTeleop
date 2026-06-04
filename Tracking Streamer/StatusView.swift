@@ -92,6 +92,7 @@ struct StatusOverlay: View {
     var mujocoManager: (any MuJoCoManager)?  // Optional MuJoCo manager for combined streaming
     @ObservedObject var dataManager = DataManager.shared
     @ObservedObject private var uvcCameraManager = UVCCameraManager.shared
+    @ObservedObject private var mouthROIProcessor = MouthROIProcessor.shared
     @ObservedObject private var recordingManager = RecordingManager.shared
     @State private var ipAddresses: [(name: String, address: String)] = []
     @State private var pythonConnected: Bool = false
@@ -278,6 +279,18 @@ struct StatusOverlay: View {
                     }
                 }
             }
+        }
+        .onAppear {
+            updateMouthROIProcessorState()
+        }
+        .onDisappear {
+            mouthROIProcessor.isEnabled = false
+        }
+        .onChange(of: dataManager.videoSource) { _, _ in
+            updateMouthROIProcessorState()
+        }
+        .onChange(of: uvcCameraManager.isCapturing) { _, _ in
+            updateMouthROIProcessorState()
         }
     }
     
@@ -1036,6 +1049,12 @@ struct StatusOverlay: View {
                         }
                         if uvcCameraManager.fps > 0 {
                             Text("\(uvcCameraManager.fps) fps")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.7))
+                                .monospacedDigit()
+                        }
+                        if uvcCameraManager.receivedFrameCount > 0 {
+                            Text("\(uvcCameraManager.receivedFrameCount) frames")
                                 .font(.caption2)
                                 .foregroundColor(.white.opacity(0.7))
                                 .monospacedDigit()
@@ -2129,6 +2148,10 @@ struct StatusOverlay: View {
                 }
             }
         }
+    }
+
+    private func updateMouthROIProcessorState() {
+        mouthROIProcessor.isEnabled = dataManager.videoSource == .uvcCamera && uvcCameraManager.isCapturing
     }
     
     private var viewControlsPanelContent: some View {

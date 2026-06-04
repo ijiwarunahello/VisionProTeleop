@@ -800,8 +800,35 @@ func fill_handUpdate() -> Handtracking_HandUpdate {
             }
         }
     }
+
+    if let mouthData = getMouthExpressionMatrices() {
+        for matrix in mouthData {
+            handUpdate.rightHand.skeleton.jointMatrices.append(matrix)
+        }
+    }
     
     return handUpdate
+}
+
+func getMouthExpressionMatrices() -> [Handtracking_Matrix4x4]? {
+    guard let snapshot = MouthExpressionStreamStore.shared.latest() else {
+        return nil
+    }
+
+    var header = Handtracking_Matrix4x4()
+    header.m00 = 779.0
+    header.m01 = 1.0
+
+    var payload = Handtracking_Matrix4x4()
+    payload.m00 = snapshot.openScore
+    payload.m01 = snapshot.widthScore
+    payload.m02 = snapshot.confidence
+    payload.m03 = Float(snapshot.sequence)
+    payload.m10 = Float(snapshot.roiWidth)
+    payload.m11 = Float(snapshot.roiHeight)
+    payload.m12 = Float(snapshot.fps)
+
+    return [header, payload]
 }
 
 /// Get stylus tracking matrices to append to the hand update

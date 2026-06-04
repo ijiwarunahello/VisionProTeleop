@@ -621,7 +621,15 @@ struct CombinedStreamingView: View {
                         do {
                             var textureOptions = TextureResource.CreateOptions(semantic: .hdrColor)
                             textureOptions.mipmapsMode = .none
-                            let texture = try TextureResource.generate(from: displayImage.cgImage!, options: textureOptions)
+                            let mouthProcessor = MouthROIProcessor.shared
+                            let sourceImage: UIImage = (isUVCMode && mouthProcessor.isEnabled)
+                                ? mouthProcessor.renderOverlay(on: displayImage)
+                                : displayImage
+                            guard let sourceCG = sourceImage.cgImage else {
+                                dlog("❌ ERROR: Mono texture source has no CGImage")
+                                return
+                            }
+                            let texture = try TextureResource.generate(from: sourceCG, options: textureOptions)
                             skyBoxMaterial.color = .init(texture: .init(texture))
                             skyBox.components[ModelComponent.self]?.materials = [skyBoxMaterial]
                         } catch {
